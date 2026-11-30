@@ -8,7 +8,10 @@
 
 /* bump alongside sw.js's CACHE string on every deploy — shown in Account so
    it's obvious at a glance whether a device is actually running the latest build */
-const APP_VERSION = 'v84';
+/* 29 Nov 2026: APP_VERSION used to be a SECOND version string, set by hand, and it had drifted
+   four builds behind APP_BUILD - the Account screen told anyone checking a phone it was running
+   v84 while the phone held v97. There is now one build string, APP_BUILD, and the Account screen
+   reads that. Keep it in step with sw.js's CACHE and index.html's ?v= on every deploy. */
 
 /* ---------------- storage adapter ---------------- */
 let STORAGE_FULL = false;
@@ -149,7 +152,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v97';
+const APP_BUILD = 'v98';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -420,6 +423,14 @@ const TRIP_TYPES = [
   {id:'psa',     label:'PSA Vessel',                        base:20,   note:'+$5 Sun/PH (tick surcharge)'},
   {id:'stgul',   label:'ST Gul / ST Benoi Vessel',          base:30,   note:'+$5 Sun/PH (tick surcharge)'},
   {id:'vessel',  label:'Vessel Visit (other)',              base:19.5, note:'incl. base waiting time'},
+  /* 26 Nov 2026 (Qris, via Michelle): "sell recycle have trips fees de, only collect or send bin
+     to repair no trips fees." Selling recycle already had its rate above. Moving one of our own
+     bins, or running one to the workshop, had no trip type at all - the driver could only pick a
+     PAID type (Send Bin, or Collect/Exchange), so an internal move was indistinguishable from a
+     customer job and was claimed at $8-$18. These two record the trip, so the bin's location still
+     updates, and pay nothing. */
+  {id:'binmove',   label:'Bin move - our own bin, no customer', base:0, note:'No trip fee'},
+  {id:'binrepair', label:'Bin to or from repair',               base:0, note:'No trip fee'},
   {id:'add',     label:'Additional / Missed Trip',          base:8},
 ];
 const SURCHARGES = [
@@ -1184,7 +1195,7 @@ function openRoleSheet(){
       </div>`).join('')}` : ''}
     <p class="muted" style="margin:10px 0 8px">To use a different account, log out and sign in with that account's PIN.</p>
     <div style="margin:6px 0"><button class="btn" onclick="logout()">🔒 Log out / switch user</button></div>
-    <p class="muted" style="margin-top:14px; text-align:center; font-size:11px">App build ${APP_VERSION}</p>`);
+    <p class="muted" style="margin-top:14px; text-align:center; font-size:11px">App build ${APP_BUILD}</p>`);
 }
 /* operator preview: view a driver's app without logging out (stays authed as operator) */
 function viewAsDriver(id){
