@@ -152,7 +152,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v98';
+const APP_BUILD = 'v99';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -2656,7 +2656,16 @@ async function onPhotoAdd(input, kind){
       const idx = tripPhotos.map(p=>p.kind).lastIndexOf(kind); /* OCR the most recently added photo */
       if(idx>=0) scanWeight(idx, kind);
     }else if(st){ st.textContent = ''; }
-  }catch(e){ if(st) st.textContent = '⚠️ Could not read that photo file.'; }
+  }catch(e){
+    /* 30 Nov 2026: "could not read that photo file" told the driver nothing and reads as "the app
+       will not let me take a photo". The usual cause is a phone saving in HEIC / High efficiency,
+       which Chrome cannot draw into a canvas; the second is the phone being out of space. Say
+       both, and say what to do about it. */
+    if(st) st.innerHTML = '⚠️ <b>That photo could not be read.</b><br>' +
+      'If your camera is set to <b>High efficiency / HEIF</b>, change it to <b>JPEG</b> in the ' +
+      'camera settings and take it again. If the phone is low on storage, free some space. ' +
+      'Tell the office either way.';
+  }
 }
 /* read-only live summary of the photo-stamped times on the driver form */
 function updateTimesDisplay(){
@@ -3205,25 +3214,42 @@ async function saveTripInner(final){
 function doLabel(t){ return (t.doType==='vessel' ? 'V ' : 'DO ') + (t.doNo || '⚠️ pending'); }
 /* CRM read-out of the photo-stamped times (locked — the driver can't set these) */
 function tripTimesHTML(t){
-  const f = m => m ? fmtTime12(msToHM(m)) : '';
+  /* 30 Nov 2026 (Michelle): this panel used to print one blanket heading - "Times - locked, from
+     driver's photos" - over every row, whatever the row actually was. On a job with no photos the
+     only row is "Accepted", which is stamped when the driver taps Accept and has nothing to do
+     with a photo, so the card claimed photographic evidence for a button press. Worse, a time the
+     driver TYPED was never shown here at all: the typed fallback below only ran when there were no
+     rows, and "Accepted" is always a row, so it never ran. Drivers typed a time, saw nothing, and
+     assumed it had not saved.
+
+     Every row now says where its own time came from, and a typed time is shown as a typed time. */
+  const f  = m => m ? fmtTime12(msToHM(m)) : '';
+  const SRC_PHOTO = '<span class="muted">· from the photo</span>';
+  const SRC_APP   = '<span class="muted">· stamped by the app</span>';
+  const SRC_TYPED = '<span class="muted">· typed by the driver</span>';
   const jt = t.jobType || '';
   const rows = [];
-  if(t.tAccept) rows.push(`▶️ Accepted <b>${f(t.tAccept)}</b>`);
-  if(t.tDO)     rows.push(`📄 DO photo <b>${f(t.tDO)}</b>`);
-  if(jt==='Collect'){ if(t.tBinOut) rows.push(`⏺️ Collected (bin out, full) <b>${f(t.tBinOut)}</b>`); }
-  else if(jt==='Delivery'){ if(t.tBinIn) rows.push(`⏺️ Delivered (bin in, empty) <b>${f(t.tBinIn)}</b>`); }
-  else if(jt==='Sell' || jt==='Dump'){ if(t.tEnd) rows.push(`✅ Finished (bin photo) <b>${f(t.tEnd)}</b>`); }
+  /* a photo time always wins; a typed one is shown only where no photo stamped that slot */
+  const slot = (icon, label, ms, typed) => {
+    if(ms)    rows.push(`${icon} ${label} <b>${f(ms)}</b> ${SRC_PHOTO}`);
+    else if(typed) rows.push(`${icon} ${label} <b>${fmtTime12(typed)}</b> ${SRC_TYPED}`);
+  };
+  if(t.tAccept) rows.push(`▶️ Accepted <b>${f(t.tAccept)}</b> ${SRC_APP}`);
+  if(t.tDO)     rows.push(`📄 DO photo <b>${f(t.tDO)}</b> ${SRC_PHOTO}`);
+  if(jt==='Collect'){ slot('⏺️','Collected (bin out, full)', t.tBinOut, t.timeEnd||t.timeStart); }
+  else if(jt==='Delivery'){ slot('⏺️','Delivered (bin in, empty)', t.tBinIn, t.timeStart||t.timeEnd); }
+  else if(jt==='Sell' || jt==='Dump'){ slot('✅','Finished (bin photo)', t.tEnd, t.timeEnd); }
   else { /* Exchange or legacy: bin IN (empty, start) then bin OUT (full, end) */
-    if(t.tBinIn)  rows.push(`🟢 Time IN (bin in, empty) <b>${f(t.tBinIn)}</b>`);
-    if(t.tBinOut) rows.push(`🔴 Time OUT (bin out, full) <b>${f(t.tBinOut)}</b>`);
+    slot('🟢','Time IN (bin in, empty)',  t.tBinIn,  t.timeStart);
+    slot('🔴','Time OUT (bin out, full)', t.tBinOut, t.timeEnd);
   }
-  if(t.tWeight) rows.push(`⚖️ Weighed <b>${f(t.tWeight)}</b>`);
-  if(!rows.length){ /* legacy trips with only a typed start/end */
-    return (t.timeStart||t.timeEnd)
-      ? `<div class="muted" style="margin-top:6px">⏱️ ${esc(t.timeStart||'—')} – ${esc(t.timeEnd||'—')}</div>` : '';
-  }
+  if(t.tWeight) rows.push(`⚖️ Weighed <b>${f(t.tWeight)}</b> ${SRC_PHOTO}`);
+  /* a job whose working times are missing altogether should say so, not look complete */
+  const hasWork = rows.some(r => !/Accepted/.test(r));
+  if(!rows.length) return '';
+  if(!hasWork) rows.push('⚠️ <b>No time in or time out yet</b> <span class="muted">· add a photo, or type the times under FIX THIS JOB</span>');
   return `<div style="margin-top:8px; font-size:12.5px; border-left:3px solid var(--brand); padding:2px 0 2px 9px">
-    ⏱️ <b>Times — locked, from driver's photos</b><br>${rows.join(' &nbsp;·&nbsp; ')}</div>`;
+    ⏱️ <b>Times</b> <span class="muted">— a photo time cannot be edited; a typed one can</span><br>${rows.join(' &nbsp;·&nbsp; ')}</div>`;
 }
 function openTripDetail(id){
   const t = S.trips.find(x=>x.id===id); if(!t) return;
@@ -3267,7 +3293,20 @@ function openTripDetail(id){
       <div><label class="f">TARE (kg) <span style="font-weight:600">empty truck</span></label><input type="number" id="df-tare" value="${t.weight?t.weight.tare:''}" oninput="dfNet()"></div>
     </div>
     <div id="df-net" class="muted" style="margin-top:4px"></div>
+    <div class="grid2">
+      <div><label class="f">TIME IN <span style="font-weight:600">${t.tBinIn?'— set by your photo':'— if you took no photo'}</span></label>
+        <input type="time" id="df-tin" value="${esc(t.timeStart||'')}" ${t.tBinIn?'disabled':''}></div>
+      <div><label class="f">TIME OUT <span style="font-weight:600">${t.tBinOut||t.tEnd?'— set by your photo':'— if you took no photo'}</span></label>
+        <input type="time" id="df-tout" value="${esc(t.timeEnd||'')}" ${(t.tBinOut||t.tEnd)?'disabled':''}></div>
+    </div>
+    <div class="muted" style="margin-top:-2px;margin-bottom:8px">A photo always wins. Where a photo stamped the time it is greyed out here, because that time is the evidence. Type a time only where there is no photo.</div>
     <label class="f">📷 ADD A PHOTO <span style="font-weight:600">— e.g. the DO you did not manage to shoot</span></label>
+    <select id="df-photokind" style="margin-bottom:6px">
+      <option value="do">📄 DO / paper</option>
+      <option value="in">🟢 Bin IN (empty, at client) — sets time in</option>
+      <option value="out">🔴 Bin OUT (full, leaving) — sets time out</option>
+    </select>
+    <div class="muted" style="margin-top:-2px;margin-bottom:6px">The time comes from the photo itself, so a shot taken earlier still carries the moment it was taken.</div>
     <input type="file" accept="image/*" multiple id="df-photo" onchange="dfPhotoAdd(this)">
     <div class="thumbs" id="df-thumbs"></div>
     <div style="margin-top:12px"><button class="btn" onclick="saveDriverFix(${t.id})">💾 Save my corrections</button></div>` : ''}
@@ -3396,12 +3435,23 @@ async function dfPhotoAdd(input){
   const box = $('#df-thumbs'); if(box) box.innerHTML = '<span class="muted">Adding photo…</span>';
   try{
     for(const f of files){
-      const raw = await new Promise((res,rej)=>{ const fr = new FileReader(); fr.onload=()=>res(fr.result); fr.onerror=rej; fr.readAsDataURL(f); });
-      dfPhotos.push({ full: await shrinkImage(raw,1600,.85), thumb: await shrinkImage(raw,240,.7) });
+      /* 30 Nov 2026: the fix panel used to stamp an added photo with the moment Save was
+         pressed, throwing away the capture time the trip form has always read. A DO shot at
+         09:40 and uploaded at 16:00 was filed as 16:00. */
+      const [raw, buf] = await Promise.all([
+        new Promise((res,rej)=>{ const fr = new FileReader(); fr.onload=()=>res(fr.result); fr.onerror=rej; fr.readAsDataURL(f); }),
+        (f.arrayBuffer ? f.arrayBuffer() : Promise.resolve(null)).catch(()=>null),
+      ]);
+      const exifMs = buf ? readExifDateMs(buf) : null;
+      dfPhotos.push({ full: await shrinkImage(raw,1600,.85), thumb: await shrinkImage(raw,240,.7),
+                      ts: exifMs || Date.now(), fromExif: !!exifMs });
     }
     input.value = '';
     if(box) box.innerHTML = dfPhotos.map(p=>`<img src="${p.thumb}">`).join('');
-  }catch(e){ if(box) box.innerHTML = '<span class="muted">⚠️ Could not read that photo.</span>'; }
+  }catch(e){
+    if(box) box.innerHTML = '<span class="muted">⚠️ That photo could not be read. If your ' +
+      'camera is set to High efficiency / HEIF, switch it to JPEG and try again, or tell the office.</span>';
+  }
 }
 async function saveDriverFix(id){
   const t = S.trips.find(x=>x.id===id); if(!t) return;
@@ -3425,13 +3475,33 @@ async function saveDriverFix(id){
      why Liu's jobs looked like they were "missing" a DO when nothing was missing. */
   if(doNo) patch.doNo = /^[0-9]+$/.test(doNo) ? Number(doNo) : doNo;
   if(gross && tare) patch.weight = {gross, tare, net: gross-tare, ticket:(t.weight && t.weight.ticket)||''};
+  /* 30 Nov 2026 (Michelle): a driver who took no photo had no way to put the times right after
+     saving - the panel had no time boxes at all, so a job finished with no time in and no time
+     out and stayed that way. He can type them here. A photo time is never overwritten: the box
+     is disabled where one exists, and this ignores anything typed into it even so. */
+  const tin  = ((($('#df-tin') ||{}).value)||'').trim();
+  const tout = ((($('#df-tout')||{}).value)||'').trim();
+  if(tin  && !t.tBinIn)            patch.timeStart = tin;
+  if(tout && !(t.tBinOut||t.tEnd)) patch.timeEnd   = tout;
+  const _fin  = (patch.timeStart || t.timeStart || msToHM(t.tBinIn));
+  const _fout = (patch.timeEnd   || t.timeEnd   || msToHM(t.tBinOut||t.tEnd));
+  if(_fin && _fout && _fout < _fin){
+    await lrInfo('Time out is earlier than time in.\n\nCheck the two times - a job cannot finish before it started.');
+    return;
+  }
   if(dfPhotos.length){
+    const kindPick = ((($('#df-photokind')||{}).value)||'do');
     const kept = (t.photos||[]).slice();
     for(let i=0;i<dfPhotos.length;i++){
       try{
         const rec = await api('addPhoto', {b64: dfPhotos[i].full.split(',')[1], name:'FIX-'+id+'-'+Date.now()+'-'+i+'.jpg'});
         if(rec && rec.id){
-          rec.kind = 'do'; rec.ts = Date.now(); kept.push(rec);
+          /* the photo's own capture time, and the slot the driver said it belongs to, so a bin
+             photo added late sets the time it is evidence of instead of being filed as a DO */
+          rec.kind = kindPick; rec.ts = dfPhotos[i].ts || Date.now(); kept.push(rec);
+          if(kindPick==='in'  && !t.tBinIn)  patch.tBinIn  = rec.ts;
+          if(kindPick==='out' && !t.tBinOut) patch.tBinOut = rec.ts;
+          if(kindPick==='do'  && !t.tDO)     patch.tDO     = rec.ts;
           PhotoDB.put({id:rec.id, full:dfPhotos[i].full, thumb:dfPhotos[i].thumb, clientId:t.clientId, driverId:t.driverId, date:t.date, createdAt:Date.now()}).catch(()=>{});
         }
       }catch(e){ /* a failed upload must never lose the field corrections below it */ }
