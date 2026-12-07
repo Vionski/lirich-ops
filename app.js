@@ -152,7 +152,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v99';
+const APP_BUILD = 'v100';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -238,10 +238,27 @@ const JOB_FLOW = {
 function jobFlow(job){ return (job && JOB_FLOW[job.jobType]) || JOB_FLOW.Exchange; }
 /* waste types the driver ticks on a land DO (mirrors the paper SEF; multi-select + Others free-text) */
 const WASTE_TYPES = ['General Waste','Wood Waste','Plastic Waste','Metal Waste','Mixed Waste','Food Waste'];
+/* v100 8 Dec 2026 (Michelle / Zion): the tick list was a fixed six, so a job the office set as
+   "Oily Rags" (DO 50502, 50349) showed nothing ticked and drivers ticked General Waste. The list is
+   now the office's own waste list (ref_lists, same as the dropdowns) plus the six, plus whatever the
+   job itself says - and the job's waste type comes pre-ticked. Exact name first, first word only
+   for the old "General" style values. */
 function wasteChecksHTML(prefix, selected, otherText){
-  const selWords = (selected||[]).map(s=>String(s).toLowerCase().split(' ')[0]);
+  const norm = x => String(x||'').trim().toLowerCase();
+  const seen = new Set(); const list = [];
+  const add = w => { w = String(w||'').trim(); if(!w || /^others?\b/i.test(w) || seen.has(norm(w))) return; seen.add(norm(w)); list.push(w); };
+  [...WASTE_TYPES, ...wasteOptions()].forEach(add);
+  const ticked = new Set();
+  (selected||[]).forEach(raw=>{
+    const v = String(raw||'').trim(); if(!v) return;
+    let hit = list.find(x=>norm(x)===norm(v));
+    if(!hit && !/\s/.test(v)) hit = list.find(x=>norm(x).split(' ')[0]===norm(v));   /* old one-word values, e.g. "General" */
+    if(!hit){ add(v); hit = v; }                                                        /* the job's own type, e.g. "Oily Rags" */
+    ticked.add(norm(hit));
+  });
+  const isSel = w => ticked.has(norm(w));
   return `<div id="${prefix}-waste">
-    ${WASTE_TYPES.map(w=>`<label class="checkline"><input type="checkbox" value="${esc(w)}" ${selWords.includes(w.toLowerCase().split(' ')[0])?'checked':''}> ${esc(w)}</label>`).join('')}
+    ${list.map(w=>`<label class="checkline"><input type="checkbox" value="${esc(w)}" ${isSel(w)?'checked':''}> ${esc(w)}</label>`).join('')}
     <label class="checkline"><input type="checkbox" id="${prefix}-waste-other-cb" value="__other__" onchange="toggleWasteOther('${prefix}')" ${otherText?'checked':''}> Others</label>
     <input type="text" id="${prefix}-waste-other" placeholder="Specify other waste" value="${esc(otherText||'')}" style="display:${otherText?'block':'none'}; margin-top:6px">
   </div>`;
