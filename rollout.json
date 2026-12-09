@@ -1,0 +1,7 @@
+{
+ "beta": {
+  "build": "",
+  "drivers": []
+ },
+ "note": "Staged release (v102). Put driver ids (1 Sathish, 2 Karthik, 3 Kumar, 4 Liu, 5 Yao Jun) and the build in beta to give them app-beta.js first."
+}

@@ -20,7 +20,7 @@ const DB = {
   load(){
     try{
       const s = JSON.parse(localStorage.getItem(this.KEY));
-      if(s && s.bins && s.seq) return migrate(s);
+      if(s && s.bins && s.seq){ this.loadedSavedAt = Number(s._savedAt||0); return migrate(s); }
     }catch(e){}
     return null;
   },
@@ -34,8 +34,12 @@ const DB = {
      memory and re-syncs from the database on load, so losing the offline copy is a
      degradation, not a stoppage. Says so once, out loud, rather than failing silently. */
   save(s){
+    try{ s._savedAt = Date.now(); }catch(_){}
+    try{ StateIDB.schedule(s); }catch(_){}
     try{ localStorage.setItem(this.KEY, JSON.stringify(s)); STORAGE_FULL=false; return true; }
     catch(e){
+      /* v102: the IndexedDB copy (no 5 MB ceiling) still holds the work - only warn when that fails too */
+      if(StateIDB.ok){ STORAGE_FULL = true; return true; }
       if(!STORAGE_FULL){
         STORAGE_FULL = true;
         try{ toast('\u26a0\ufe0f This phone is out of storage for the offline copy. The app still works and still saves to the database \u2014 tell the office.'); }catch(_){}
@@ -44,6 +48,53 @@ const DB = {
     }
   },
 };
+
+/* ---------------- v102 (Michelle 9 Dec 2026, "B"): second copy of the state in IndexedDB ----------------
+   localStorage tops out near 5 MB and a failed save used to leave an OLD copy behind, which the next
+   open then loaded. Every save now also goes to IndexedDB (no practical size limit), written a moment
+   later in the background and immediately when the app is closed or hidden. On open the app starts
+   from localStorage as before (fast), then checks IndexedDB and switches to it if it is newer -
+   e.g. the localStorage save had failed. Nothing here talks to the server. */
+const StateIDB = {
+  NAME:'lirich-state', STORE:'kv', _db:null, ok:false, ready:false, _pending:null, _t:null,
+  open(){
+    if(this._db) return Promise.resolve(this._db);
+    return new Promise((res, rej)=>{
+      const rq = indexedDB.open(this.NAME, 1);
+      rq.onupgradeneeded = ()=>rq.result.createObjectStore(this.STORE);
+      rq.onsuccess = ()=>{ this._db = rq.result; res(this._db); };
+      rq.onerror = ()=>rej(rq.error);
+    });
+  },
+  get(){
+    return this.open().then(db=>new Promise((res, rej)=>{
+      const rq = db.transaction(this.STORE, 'readonly').objectStore(this.STORE).get('state');
+      rq.onsuccess = ()=>res(rq.result || null); rq.onerror = ()=>rej(rq.error);
+    }));
+  },
+  _write(s){
+    return this.open().then(db=>new Promise((res, rej)=>{
+      const tx = db.transaction(this.STORE, 'readwrite');
+      tx.objectStore(this.STORE).put(s, 'state');
+      tx.oncomplete = ()=>{ this.ok = true; res(true); };
+      tx.onerror = ()=>{ this.ok = false; rej(tx.error); };
+    }));
+  },
+  schedule(s){
+    if(typeof indexedDB === 'undefined') return;
+    this._pending = s;
+    if(!this.ready) return;                      /* boot: wait until the newer-copy check is done */
+    clearTimeout(this._t); this._t = setTimeout(()=>this.flush(), 800);
+  },
+  flush(){
+    clearTimeout(this._t);
+    const s = this._pending; this._pending = null;
+    if(!s || !this.ready) return;
+    try{ this._write(JSON.parse(JSON.stringify(s))).catch(()=>{}); }catch(e){ this.ok = false; }
+  },
+};
+document.addEventListener('visibilitychange', ()=>{ if(document.hidden) StateIDB.flush(); });
+window.addEventListener('pagehide', ()=>StateIDB.flush());
 
 /* ---------------- photo database (IndexedDB) ----------------
    Full-resolution DO photos live here — IndexedDB holds far more
@@ -152,7 +203,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v100';
+const APP_BUILD = 'v102';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -652,6 +703,15 @@ function migrate(s){
     if(j.siteIdx === undefined) j.siteIdx = 0;
     if(j.contactIdx === undefined) j.contactIdx = 0;
   });
+  /* v102 (9 Dec 2026 audit): 1,651 office-recorded trips/jobs carry the driver CODE ('SATHISH')
+     where the app uses the id (1). Every driver screen compares ids, so those trips never showed in
+     the driver's own My Pay / Job card (Sathish: 100 trips in Nov-Dec missing). On a driver phone they
+     are now read as the id. Nothing is written back to the server by this. */
+  if(s.role && s.role.kind==='driver'){
+    const CODE_ID = {SATHISH:1, KARTHIK:2, KUMAR:3, LIU:4, YAO_JUN:5};
+    const fixId = x => { if(x && typeof x.driverId==='string'){ const n = CODE_ID[x.driverId.toUpperCase()]; if(n) x.driverId = n; } };
+    (s.trips||[]).forEach(fixId); (s.jobs||[]).forEach(fixId);
+  }
   (s.trips||[]).forEach(t=>{ if(t._sales === 'Marcus') t._sales = 'Kevin'; if(t.tonnAdj === undefined) t.tonnAdj = 0; if(t.weightAdj === undefined) t.weightAdj = 0;
     if(t.wasteTypes === undefined) t.wasteTypes = t.waste ? [t.waste] : []; if(t.wasteOther === undefined) t.wasteOther = '';
     if(t.vehicleNo === undefined) t.vehicleNo = ''; if(t.sigName === undefined) t.sigName = ''; if(t.sigPosition === undefined) t.sigPosition = ''; });
@@ -670,8 +730,41 @@ function migrate(s){
 
 /* ---------------- state ---------------- */
 let S = DB.load();
-if(!S){ S = seed(); DB.save(S); }
-function persist(){ DB.save(S); }
+if(!S){ S = seed(); DB.loadedSavedAt = 0; DB.save(S); }
+/* v101 9 Dec 2026 (Michelle): a driver's phone carried the whole company's history - 3,950 trips,
+   4,327 jobs, 11 MB against a ~5 MB phone limit - so the offline copy failed to save, every reopen
+   re-downloaded everything and replaced unsent work, and every tap stalled. A driver's phone now
+   keeps only what the driver uses:
+     - jobs: open ones, and his own closed ones from the last 7 days (daily job card, To fix)
+     - trips: his own, from the 1st of last month (My Pay shows this month and last full month)
+     - photos and signature: only on today's trips; older ones keep a stub (kind only) - the full
+       photos are in the office console / storage and were never removed from there.
+   The office copy on the server is untouched. Operators keep everything. */
+const SLIM_JOB_DAYS = 7;
+function firstOfLastMonth(){ const d = new Date(); d.setDate(1); d.setMonth(d.getMonth()-1);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-01'; }
+function slimForDriver(){
+  if(!(S.role && S.role.kind==='driver') || isTestMode()) return;
+  const me = S.role.driverId;
+  const jobCut = (function(){ const d=new Date(); d.setDate(d.getDate()-SLIM_JOB_DAYS);
+    return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
+  const tripCut = firstOfLastMonth();
+  const open = j => j && (j.status==='assigned' || j.status==='in_progress');
+  S.jobs = (S.jobs||[]).filter(j => j && j.driverId===me && (open(j) || String(j.date||'') >= jobCut));
+  S.trips = (S.trips||[]).filter(t => t && t.driverId===me && (t._unsynced || String(t.date||'') >= tripCut));
+  S.trips.forEach(t=>{
+    if(t.date===TODAY || t._unsynced) return;
+    if(Array.isArray(t.photos) && t.photos.some(p=>p && typeof p==='object' && (p.url||p.thumb)))
+      t.photos = t.photos.map(p => (p && typeof p==='object') ? {id:p.id, kind:p.kind, ts:p.ts||0, archived:true} : {archived:true});
+  });
+}
+let SLIM_PHOTO_SWEEP_DONE = false;
+function sweepOldPhotoCache(){
+  /* the full-size photo cache on the phone (IndexedDB) - keep today's only */
+  if(SLIM_PHOTO_SWEEP_DONE || !(S.role && S.role.kind==='driver')) return; SLIM_PHOTO_SWEEP_DONE = true;
+  try{ PhotoDB.all().then(rows=>(rows||[]).forEach(r=>{ if(r && r.date && r.date < TODAY) PhotoDB.del(r.id).catch(()=>{}); })).catch(()=>{}); }catch(e){}
+}
+function persist(){ try{ slimForDriver(); }catch(e){} DB.save(S); try{ sweepOldPhotoCache(); }catch(e){} }
 
 /* Test Driver is a browser-session rehearsal, never a shared job or trip.
    It copies Yao Jun's newest real job only in memory; closing/reloading resets it. */
@@ -1734,6 +1827,8 @@ function driverJobCard(j){
     ${j.status!=='done' ? `<button class="btn ghost slim" style="margin-top:8px; color:var(--red); border-color:var(--red)" onclick="voidJob(${j.id})">🚫 Cancel job</button>` : ''}
   </div>`;
 }
+/* v102: a long Late list (up to 96 on one phone, 9 Dec) rendered every card on every tap - the 5 newest show, the rest on request */
+let SHOW_ALL_LATE = false;
 function vMyJobs(){
   /* ⚠⚠ REVERTED 1 Sep 2026 (Michelle): a job needing a weight is NOT done, so it must NOT sit in
      "Done today". A job has TWO parts before it can close — (1) the e-DO: signature + photos,
@@ -1760,7 +1855,7 @@ function vMyJobs(){
     ${isTestMode()?`<div class="card" style="background:#fff7e8;border:1px solid var(--amber)"><b>TEST ONLY</b> — copied from Yao Jun’s newest job${testJob()?' #'+testJob()._sourceJobId:''}. Photos stay in this browser session; no job, trip or photo is sent to the office.</div>`:''}
     ${fleetOrdersHTML()}
     ${todayActive.map(driverJobCard).join('') || (late.length?'':'<div class="card empty">No jobs right now. 👍</div>')}
-    ${late.length?`<h2 style="margin:18px 2px 8px; font-size:15px; color:var(--red)">⏰ Late jobs (${late.length}) — from earlier days</h2>${late.map(driverJobCard).join('')}`:''}
+    ${late.length?`<h2 style="margin:18px 2px 8px; font-size:15px; color:var(--red)">⏰ Late jobs (${late.length}) — from earlier days</h2>${(SHOW_ALL_LATE || late.length<=5 ? late : late.slice(-5)).map(driverJobCard).join('')}${!SHOW_ALL_LATE && late.length>5 ? `<button class="btn ghost" style="width:100%;margin-top:6px" onclick="SHOW_ALL_LATE=true;render()">Show all ${late.length} late jobs</button>` : ''}`:''}
     ${doneToday.length?`<div class="card"><h2>✅ Done today (${doneToday.length})</h2>${doneToday.map(j=>{
       const c=client(j.clientId);
       const t=S.trips.find(x=>x.jobId===j.id);
@@ -3158,7 +3253,19 @@ async function saveTripInner(final){
       sigName, sigPosition, photos: existingTripPhotos.concat(newPhotoRecords), final,
       ...(isDriver ? {surchargeClaims, otherClaim} : {}),
     };
-    const st = await api('updateTrip', {id: draft.id, patch});
+    let st;
+    try{
+      st = await api('updateTrip', {id: draft.id, patch});
+    }catch(e){
+      /* v101: the server no longer pretends to save a trip it does not have. Send the whole trip
+         (with the photos and signature already uploaded above) as a new one instead. */
+      if(!/trip_missing/.test(String(e && e.message || e))) throw e;
+      const full = Object.assign({}, draft, patch);
+      delete full.id; delete full._unsynced; delete full.tServer;
+      st = await api('addTrip', {trip: full, final});
+      const saved = mutationEntity(st, 'trip');
+      if(saved){ S.trips = S.trips.filter(x=>x!==draft && !(x.jobId && x.jobId===saved.jobId && x.id!==saved.id)); upsertCompact(S.trips, saved, 'id'); persist(); }
+    }
     render();
     toast(final ? '✅ Sent to office — thanks!' : "💾 Progress saved — resume anytime from My Jobs");
     const doPhoto = photosToUpload.find(p=>p.kind==='do');
@@ -3285,7 +3392,8 @@ function openTripDetail(id){
       ${t.vessel?`<div class="muted">🚢 ${esc(t.vessel.name||'Vessel')} — ${VESSEL_CATS.map(v=>t.vessel[v.k]?v.label.slice(0,1)+':'+t.vessel[v.k]+'m³':'').filter(Boolean).join(' · ')||'no categories'}</div>`:''}
       ${t.weight?`<div class="muted">⚖️ Ticket ${esc(t.weight.ticket)} — gross ${t.weight.gross} / tare ${t.weight.tare}${t.weightAdj?` <b>${t.weightAdj>0?'+':''}${t.weightAdj}</b>`:''} = net <b>${weightNet(t)} kg</b>${t.weightAdj?' <span class="tag">ADJUSTED</span>':''}</div>`:''}
       ${t.remarks?`<div class="muted">📝 ${esc(t.remarks)}</div>`:''}
-      ${t.photos.length?`<div class="thumbs">${t.photos.map(p=> typeof p==='string'
+      ${(t.photos||[]).some(p=>p && p.archived)?`<div class="muted">📷 ${t.photos.length} photo(s) incl. signature saved with the office.</div>`:''}
+      ${t.photos.length && !t.photos.some(p=>p && p.archived)?`<div class="thumbs">${t.photos.map(p=> typeof p==='string'
         ? `<img src="${p}">`
         : `<img src="${p.thumb}" style="cursor:pointer" onclick="openPhotoView('${p.id}')">`).join('')}</div>
         <div class="muted" style="margin-top:4px">Tap a photo to open the full-size DO from the archive.</div>`:''}
@@ -3689,13 +3797,29 @@ function sheetRows(){
    localStorage is only this device's cache. All mutations go
    through api(); other devices pick changes up by polling.
    ============================================================ */
+/* v102 (Michelle 9 Dec 2026, "C"): a driver's phone asks for its own data only (the server applies the
+   same rule as slimForDriver) - about 0.6 MB instead of 11 MB. Operators and Test Driver get everything. */
+function stateQS(){
+  return (S.role && S.role.kind==='driver' && !isTestMode() && S.role.driverId!=null)
+    ? '?state=1&driver=' + encodeURIComponent(S.role.driverId) : '?state=1';
+}
 function sharedOf(s){
   return {clients:s.clients, bins:s.bins, jobs:s.jobs, trips:s.trips, seq:s.seq, rev:s.rev||0};
 }
 function adoptShared(st){
   if(!st || !st.rev) return;
+  /* v101 9 Dec 2026 (Yao Jun, Savills Green Hub): a full refresh used to replace every trip on the
+     phone with the server's list, so a trip this phone had saved but the server never received
+     vanished - signature and all. Trips the server does not have, belonging to this phone's driver
+     and not yet acknowledged by the server, are now kept and shown until they reach the office. */
+  const serverIds = new Set((st.trips||[]).map(t=>t && t.id));
+  const serverJobs = new Set((st.trips||[]).filter(t=>t && t.jobId).map(t=>t.jobId));
+  const mine = S.role && S.role.kind==='driver' ? S.role.driverId : null;
+  const keep = (S.trips||[]).filter(t=>t && mine!=null && t.driverId===mine && !t.tServer
+    && !serverIds.has(t.id) && !(t.jobId && serverJobs.has(t.jobId)));
   S.clients = st.clients; S.bins = st.bins; S.jobs = st.jobs;
-  S.trips = st.trips; S.seq = st.seq; S.rev = st.rev;
+  S.trips = (st.trips||[]).concat(keep.map(t=>Object.assign(t, {_unsynced:true})));
+  S.seq = st.seq; S.rev = st.rev;
   migrate(S); persist();
 }
 function upsertCompact(list, item, key){
@@ -3734,7 +3858,7 @@ async function api(action, payload){
   let d;
   try{ d = JSON.parse(raw); }
   catch(e){ toast('⚠️ Database script is outdated — paste the new google-sheet-sync.gs and redeploy'); throw new Error('outdated script'); }
-  if(d.error){ toast('⚠️ Database: ' + d.error); throw new Error(d.error); }
+  if(d.error){ if(!/trip_missing/.test(String(d.error))) toast('⚠️ Database: ' + d.error); throw new Error(d.error); }
   if(d.rev && Array.isArray(d.jobs) && Array.isArray(d.trips)) adoptShared(d); /* old server */
   else if(d.rev) applyCompact(d); /* compact mutation response */
   return d;
@@ -3763,7 +3887,7 @@ async function bootRemote(){
       render();
       return;
     }
-    const st = await (await fetch(dbGet('?state=1'))).json();
+    const st = await (await fetch(dbGet(stateQS()))).json();
     if(st.empty){
       /* first device online initialises the central database with its local data */
       await api('initState', {state: sharedOf(S)});
@@ -3789,7 +3913,7 @@ async function pollRemote(force){
         delta.changes.forEach(ch=>applyCompact({rev:ch.rev, payload:ch.payload}, false));
         S.rev = Number(delta.rev || S.rev); migrate(S); persist(); render();
       }else{
-        const st = await (await fetch(dbGet('?state=1'))).json();
+        const st = await (await fetch(dbGet(stateQS()))).json();
         if(st.rev){ adoptShared(st); render(); }
       }
     }
@@ -4594,6 +4718,11 @@ function vMyPay(){
   const wk = daysAgoStr(6), mo = daysAgoStr(29);
   const week = all.filter(t=>t.date>=wk);
   const last30 = all.filter(t=>t.date>=mo);
+  /* v101: drivers are paid by month - show this month so far and the last full month */
+  const thisM = TODAY.slice(0,7), lastM = firstOfLastMonth().slice(0,7);
+  const monthName = ym => new Date(ym+'-01T00:00:00').toLocaleString('en-SG',{month:'long'});
+  const thisMonth = all.filter(t=>String(t.date||'').slice(0,7)===thisM);
+  const lastMonth = all.filter(t=>String(t.date||'').slice(0,7)===lastM);
   const byDate = {};
   last30.forEach(t=>{ (byDate[t.date] = byDate[t.date]||[]).push(t); });
   const dates = Object.keys(byDate).sort().reverse();
@@ -4604,8 +4733,8 @@ function vMyPay(){
       <div class="lbl">${today.length} trip${today.length===1?'':'s'} today</div>
     </div>
     <div class="kpis">
-      <div class="kpi green"><div class="num">${money(payOf(week))}</div><div class="lbl">THIS WEEK (7 DAYS) · ${week.length} TRIP${week.length===1?'':'S'}</div></div>
-      <div class="kpi blue"><div class="num">${money(payOf(last30))}</div><div class="lbl">LAST 30 DAYS · ${last30.length} TRIP${last30.length===1?'':'S'}</div></div>
+      <div class="kpi green"><div class="num">${money(payOf(thisMonth))}</div><div class="lbl">${monthName(thisM).toUpperCase()} SO FAR · ${thisMonth.length} TRIP${thisMonth.length===1?'':'S'}</div></div>
+      <div class="kpi blue"><div class="num">${money(payOf(lastMonth))}</div><div class="lbl">${monthName(lastM).toUpperCase()} (FULL MONTH) · ${lastMonth.length} TRIP${lastMonth.length===1?'':'S'}</div></div>
     </div>
     <h2 style="margin:6px 2px 10px; font-size:16px">📅 Last 30 days</h2>
     ${dates.map(date=>`
@@ -4657,6 +4786,69 @@ async function seedDemoPhoto(){
   }catch(e){ /* photo demo is best-effort */ }
 }
 
+/* ---------------- v102 (Michelle 9 Dec 2026, "A"): phone health report ----------------
+   On every open (and hourly, and a few seconds after a script error) a driver's phone tells the office
+   its build, storage, unsent work, last sync and recent errors. The office sees it on the Lirich OS
+   console (Phones) and gets a WhatsApp alert, so a stuck phone is found before the driver complains.
+   Small (about 1 KB), silent, never blocks the app; nothing personal beyond the driver's name. */
+const HEALTH = {errors:[], last:0, t:null};
+function healthDeviceId(){
+  try{ let id = localStorage.getItem('lirich-dev-id');
+    if(!id){ id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2,8); localStorage.setItem('lirich-dev-id', id); }
+    return id; }catch(e){ return 'nostore'; }
+}
+function healthNote(m, at){
+  try{ HEALTH.errors.push({t:Date.now(), m:String(m||'').slice(0,200), at:String(at||'').slice(0,60)}); HEALTH.errors = HEALTH.errors.slice(-8);
+    clearTimeout(HEALTH.t); HEALTH.t = setTimeout(()=>reportHealth('error'), 5000); }catch(_){}
+}
+window.addEventListener('error', e=>healthNote(e && e.message, e && ((e.filename||'').split('/').pop()+':'+(e.lineno||''))));
+window.addEventListener('unhandledrejection', e=>{ const r = e && e.reason; const m = String((r && r.message) || r || '');
+  if(/offline|trip_missing|test driver/i.test(m)) return; healthNote(m, 'promise'); });
+async function reportHealth(reason){
+  try{
+    if(!S.auth || !S.role || S.role.kind!=='driver' || isTestMode()) return;
+    if(!navigator.onLine || !S.settings || !S.settings.sheetUrl) return;
+    if(reason==='error' && Date.now()-HEALTH.last < 120000) return;
+    if(reason==='poll' && Date.now()-HEALTH.last < 55*60000) return;
+    HEALTH.last = Date.now();
+    let est = null;
+    try{ if(navigator.storage && navigator.storage.estimate){ const q = await navigator.storage.estimate(); est = {usedMB: Math.round((q.usage||0)/1048576), quotaMB: Math.round((q.quota||0)/1048576)}; } }catch(_){}
+    let lsKB = null; try{ lsKB = Math.round(((localStorage.getItem(DB.KEY)||'').length)/1024); }catch(_){}
+    let ch = 'stable'; try{ ch = localStorage.getItem('lirich-channel') || 'stable'; }catch(_){}
+    const me = S.role.driverId, d = driver(me);
+    const info = {reason, build: APP_BUILD, channel: ch, at: new Date().toISOString(),
+      standalone: !!((window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone),
+      ua: String(navigator.userAgent||'').slice(0,180), sw: !!(navigator.serviceWorker && navigator.serviceWorker.controller),
+      lsKB, storageFull: !!STORAGE_FULL, idbOk: !!StateIDB.ok, storage: est,
+      trips: (S.trips||[]).length, jobs: (S.jobs||[]).length,
+      unsynced: (S.trips||[]).filter(t=>t && t._unsynced).length,
+      openJobs: (S.jobs||[]).filter(j=>j && j.driverId===me && (j.status==='assigned'||j.status==='in_progress')).length,
+      rev: S.rev||0, lastSyncOk: LAST_SYNC_OK_AT ? new Date(LAST_SYNC_OK_AT).toISOString() : null,
+      syncErr: LAST_SYNC_ERR ? {at: new Date(LAST_SYNC_ERR.at).toISOString(), msg: String(LAST_SYNC_ERR.msg).slice(0,160)} : null,
+      errors: HEALTH.errors};
+    await fetch(S.settings.sheetUrl, {method:'POST', body: JSON.stringify({action:'health', key: DEVICE_KEY,
+      device: healthDeviceId(), driverId: me, name: d ? d.name : '', build: APP_BUILD, info})});
+  }catch(e){ /* health reporting must never get in the way */ }
+}
+
+/* ---------------- v102 (Michelle 9 Dec 2026, "F"): staged release ----------------
+   rollout.json (next to the app) lists the drivers who get the next build first:
+     {"beta": {"build": "v103", "drivers": [5]}}
+   Those phones load app-beta.js from their next open; everyone else stays on app.js. Once the
+   beta has run a day without trouble, app-beta.js is copied over app.js and the list is emptied.
+   index.html falls back to app.js if app-beta.js is missing. */
+async function checkRollout(){
+  try{
+    if(!S.auth || !S.role || S.role.kind!=='driver' || !navigator.onLine) return;
+    const r = await fetch('rollout.json?t=' + Date.now(), {cache:'no-store'});
+    if(!r.ok) return;
+    const j = await r.json();
+    const b = j && j.beta;
+    const on = !!(b && b.build && Array.isArray(b.drivers) && b.drivers.map(Number).includes(Number(S.role.driverId)));
+    localStorage.setItem('lirich-channel', on ? 'beta' : 'stable');
+  }catch(e){}
+}
+
 /* ---------------- boot ---------------- */
 /* personal driver links (?u=d1 … ?u=d5) lock this device to that driver;
    the lock is remembered so it survives Add to Home Screen */
@@ -4674,7 +4866,29 @@ try{
 /* never boot into an operator preview — start clean */
 if(S.viewAs){ delete S.viewAs; if(S.auth && S.auth.userId==='op') S.role={kind:'operator',driverId:null}; persist(); }
 render();
-bootRemote();                       /* connect to the central database */
+/* v102 (B): before talking to the server, take the IndexedDB copy if it is newer than what
+   localStorage gave us (a failed localStorage save leaves an older copy behind). */
+(async function(){
+  try{
+    if(typeof indexedDB !== 'undefined'){
+      const x = await StateIDB.get();
+      StateIDB.ok = true;
+      if(x && x.bins && x.seq && Number(x._savedAt||0) > Number(DB.loadedSavedAt||0) + 1000){
+        const keep = {settings: S.settings, auth: S.auth, role: S.role, tab: S.tab};
+        S = migrate(x);
+        if(!S.auth && keep.auth){ S.auth = keep.auth; S.role = keep.role; }
+        if(keep.settings && keep.settings.lockUser) S.settings.lockUser = keep.settings.lockUser;
+        render();
+      }
+    }
+  }catch(e){ StateIDB.ok = false; }
+  StateIDB.ready = true;
+  StateIDB.schedule(S);
+  try{ await bootRemote(); }catch(e){}
+  reportHealth('open');
+  checkRollout();
+})();
+setInterval(()=>reportHealth('poll'), 10*60000);
 fetchSheetDB();                     /* dropdown options from "Customer DB" tab */
 setInterval(()=>pollRemote(false), 60000); /* operators: 1 min; drivers: 15 min while visible */
 setInterval(()=>{ if(S.role && S.role.kind==='driver' && !document.hidden) fetchFleetOrders(); }, 60000); /* driver helper enforces its own 3 h cache (FLEET_ORDERS_CACHE_MS) */

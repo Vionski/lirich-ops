@@ -7,8 +7,8 @@
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#050A30">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<link rel="icon" href="icon-192.png" type="image/png">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-gold-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icon-gold-192.png">
 <!-- website branding fonts (Cinzel wordmark + Ma Shan Zheng calligraphy); fall back to serif/KaiTi offline -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -318,7 +318,17 @@ body.big-ui .edo-daywarn{font-size:13.5px}
 </div>
 <div id="toasts"></div>
 
-<script src="app.js?v=100"></script>
+<script>
+/* v102 (F): drivers named in rollout.json load the next build (app-beta.js) first; everyone else app.js.
+   A missing app-beta.js falls back to app.js. */
+(function(){
+  var ch = 'stable'; try{ ch = localStorage.getItem('lirich-channel') || 'stable'; }catch(e){}
+  function load(src, fb){ var s = document.createElement('script'); s.src = src; s.async = false;
+    if(fb) s.onerror = function(){ try{ localStorage.setItem('lirich-channel','stable'); }catch(e){} load(fb); };
+    document.body.appendChild(s); }
+  if(ch === 'beta') load('app-beta.js?v=102', 'app.js?v=102'); else load('app.js?v=102');
+})();
+</script>
 <script>
 if('serviceWorker' in navigator && (location.protocol==='https:' || ['localhost','127.0.0.1'].includes(location.hostname))){
   navigator.serviceWorker.register('sw.js').catch(()=>{});
