@@ -203,7 +203,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v102';
+const APP_BUILD = 'v103';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -707,6 +707,11 @@ function migrate(s){
      where the app uses the id (1). Every driver screen compares ids, so those trips never showed in
      the driver's own My Pay / Job card (Sathish: 100 trips in Nov-Dec missing). On a driver phone they
      are now read as the id. Nothing is written back to the server by this. */
+  /* v103 (10 Dec 2026, Yao Jun's phone emptied itself): every driver screen compares the driver id
+     with ===, so an id held as text ("5") hides all of the driver's own jobs and trips. Always a number. */
+  if(s.role && s.role.kind==='driver' && s.role.driverId!=null && typeof s.role.driverId!=='number'){
+    const n = Number(String(s.role.driverId).replace(/^d/i,'')); if(Number.isFinite(n) && n>0) s.role.driverId = n;
+  }
   if(s.role && s.role.kind==='driver'){
     const CODE_ID = {SATHISH:1, KARTHIK:2, KUMAR:3, LIU:4, YAO_JUN:5};
     const fixId = x => { if(x && typeof x.driverId==='string'){ const n = CODE_ID[x.driverId.toUpperCase()]; if(n) x.driverId = n; } };
@@ -3907,6 +3912,11 @@ async function pollRemote(force){
     if(!force && Date.now()-lastRemotePollAt < minAge) return;
     lastRemotePollAt = Date.now();
     const r = await (await fetch(dbGet('?rev=1'))).json();
+    /* v103 (10 Dec 2026): a driver phone that holds no jobs and no trips at all is broken, not idle -
+       Yao Jun's phone was up to date with the server yet empty, so it only ever asked for new changes.
+       It now reloads its own data in that case. */
+    const emptyDriver = !!(S.role && S.role.kind==='driver' && !isTestMode() && !(S.trips||[]).length && !(S.jobs||[]).length);
+    if(emptyDriver && r.rev){ HEALTH.healed = (HEALTH.healed||0) + 1; S.rev = 0; }
     if(r.rev && r.rev !== S.rev){
       const delta = await (await fetch(dbGet('?changes=1&since='+encodeURIComponent(S.rev||0)))).json();
       if(delta && !delta.full_required && Array.isArray(delta.changes)){
@@ -4816,7 +4826,7 @@ async function reportHealth(reason){
     let lsKB = null; try{ lsKB = Math.round(((localStorage.getItem(DB.KEY)||'').length)/1024); }catch(_){}
     let ch = 'stable'; try{ ch = localStorage.getItem('lirich-channel') || 'stable'; }catch(_){}
     const me = S.role.driverId, d = driver(me);
-    const info = {reason, build: APP_BUILD, channel: ch, at: new Date().toISOString(),
+    const info = {reason, build: APP_BUILD, channel: ch, at: new Date().toISOString(), roleIdType: typeof me, healed: HEALTH.healed||0,
       standalone: !!((window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone),
       ua: String(navigator.userAgent||'').slice(0,180), sw: !!(navigator.serviceWorker && navigator.serviceWorker.controller),
       lsKB, storageFull: !!STORAGE_FULL, idbOk: !!StateIDB.ok, storage: est,
