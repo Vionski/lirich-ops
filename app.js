@@ -203,7 +203,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v103';
+const APP_BUILD = 'v104';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -416,6 +416,7 @@ function sigPadClear(prefix){
   const cv = $('#'+prefix+'-sig-pad'); if(!cv) return;
   cv.getContext('2d').clearRect(0,0,cv.width,cv.height); cv._hasInk = false;
   const hint = $('#'+prefix+'-sig-hint'); if(hint) hint.style.display='block';
+  draftSaveSoon();
 }
 /* {name, position, dataUrl} or null if nothing was signed */
 function readSignature(prefix){
@@ -864,9 +865,17 @@ function toast(msg){
   setTimeout(()=>el.remove(), 4200);
 }
 function openSheet(html){ $('#sheet').innerHTML = html; $('#overlay').classList.add('open'); }
-function closeSheet(){ $('#overlay').classList.remove('open'); }
+function closeSheet(){
+  /* v104: a job form being filled in is written to the phone before it closes (handover item 16) */
+  let kept = false;
+  try{ if(!TRIP_SAVING && draftActiveJob()){ draftSaveNow(); kept = true; } }catch(e){}
+  $('#overlay').classList.remove('open');
+  if(kept){ try{ toast('💾 Kept on this phone — tap the job to carry on'); render(); }catch(e){} }
+}
 $('#overlay') && document.addEventListener('click', e=>{
-  if(e.target === $('#overlay')) closeSheet();
+  if(e.target !== $('#overlay')) return;
+  try{ if(draftActiveJob()) return; }catch(_){}   /* a stray tap beside a job form must not close it */
+  closeSheet();
 });
 function sheetTitle(t){ return `<h3>${t}<button class="x" onclick="closeSheet()">✕</button></h3>`; }
 /* ---- branded in-app dialogs. Native confirm()/prompt()/alert() are stamped by the browser
@@ -1826,7 +1835,7 @@ function driverJobCard(j){
     ${wp
       ? `<button class="btn djob-act" onclick="openWeighForm(${trip.id})">⚖️ Add weight</button>`
       : started
-        ? `<button class="btn djob-act" onclick="openTripForm({jobId:${j.id}})">📸 Continue job</button>`
+        ? `${DraftDB.failed.has(draftKey(j.id)) ? '<div class="djob-sub" style="color:var(--red);font-weight:800;margin-top:6px">⚠️ NOT SENT — kept on this phone. Open and press Done again.</div>' : ''}<button class="btn djob-act" onclick="openTripForm({jobId:${j.id}})">${(trip || DraftDB.keys.has(draftKey(j.id))) ? '📸 Continue job' : '📸 Start job'}</button>`
         : `<button class="btn djob-act" onclick="acceptJob(${j.id})">▶️ Accept job</button>`}
     ${!wp && trip && !hasWeight ? `<button class="btn ghost" style="margin-top:8px" onclick="openWeighForm(${trip.id})">⚖️ Add weight</button>` : ''}
     ${j.status!=='done' ? `<button class="btn ghost slim" style="margin-top:8px; color:var(--red); border-color:var(--red)" onclick="voidJob(${j.id})">🚫 Cancel job</button>` : ''}
@@ -2487,6 +2496,145 @@ function vJobCard(){
 /* ============================================================
    TRIP / DO FORM (core screen)
    ============================================================ */
+/* ================= v104 (Michelle 16 Dec 2026: "don't want temporary fix") =================
+   SAVED ON THE PHONE FIRST. Until v103 a job being filled in lived only in the open form:
+   closing it (backdrop tap, X, back gesture) threw it away, and saveTrip() closed the form
+   BEFORE talking to the server, so a failed send lost everything too - and on a resumed job a
+   photo or signature that failed to upload was dropped without a word while the screen said
+   "Sent". Now every field, photo and the signature of an open job is written to this phone's
+   own database (IndexedDB, store lirich-drafts) as it is entered, and is only removed when the
+   server has confirmed the whole save. Nothing here talks to the server. */
+const DraftDB = {
+  NAME:'lirich-drafts', STORE:'kv', _db:null, ok:false, keys:new Set(), failed:new Set(),
+  open(){
+    if(this._db) return Promise.resolve(this._db);
+    return new Promise((res, rej)=>{
+      let rq; try{ rq = indexedDB.open(this.NAME, 1); }catch(e){ return rej(e); }
+      rq.onupgradeneeded = ()=>{ rq.result.createObjectStore(this.STORE); };
+      rq.onsuccess = ()=>{ this._db = rq.result; this.ok = true; res(this._db); };
+      rq.onerror = ()=>rej(rq.error);
+    });
+  },
+  _tx(mode, fn){
+    return this.open().then(db=>new Promise((res, rej)=>{
+      const tx = db.transaction(this.STORE, mode); const st = tx.objectStore(this.STORE);
+      let out; try{ out = fn(st); }catch(e){ return rej(e); }
+      tx.oncomplete = ()=>res(out && 'result' in out ? out.result : undefined);
+      tx.onerror = ()=>rej(tx.error); tx.onabort = ()=>rej(tx.error);
+    }));
+  },
+  get(k){ return this._tx('readonly', st=>st.get(k)).catch(()=>null); },
+  put(k, v){ this.keys.add(k); if(v && v.failed) this.failed.add(k); else this.failed.delete(k);
+    return this._tx('readwrite', st=>st.put(v, k)).then(()=>true).catch(()=>false); },
+  del(k){ this.keys.delete(k); this.failed.delete(k);
+    return this._tx('readwrite', st=>st.delete(k)).then(()=>true).catch(()=>false); },
+  /* on open: learn which jobs hold a draft (so the job card can say so) and drop drafts older than 14 days */
+  async boot(){
+    try{
+      const db = await this.open(); const cut = Date.now() - 14*86400e3;
+      await new Promise(res=>{
+        const tx = db.transaction(this.STORE, 'readwrite'); const st = tx.objectStore(this.STORE);
+        const rq = st.openCursor();
+        rq.onsuccess = ()=>{ const c = rq.result; if(!c) return;
+          const v = c.value || {};
+          if((v.savedAt||0) < cut) c.delete();
+          else { this.keys.add(c.key); if(v.failed) this.failed.add(c.key); }
+          c.continue(); };
+        tx.oncomplete = res; tx.onerror = res; tx.onabort = res;
+      });
+    }catch(e){}
+    try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+  },
+};
+const draftKey = jobId => 'job:' + jobId;
+let DRAFT_JOB = null, DRAFT_T = null, DRAFT_RESTORING = false;
+function draftActiveJob(){
+  const el = $('#tf-job'); if(!el || !$('#overlay') || !$('#overlay').classList.contains('open')) return null;
+  if(!(S.role && S.role.kind==='driver') || isTestMode()) return null;
+  const id = Number(el.value)||0; return id > 0 ? id : null;
+}
+function draftCollect(){
+  const fields = {};
+  $('#sheet').querySelectorAll('input, select, textarea').forEach(el=>{
+    if(!el.id || el.type==='file' || el.type==='hidden') return;
+    fields[el.id] = (el.type==='checkbox' || el.type==='radio') ? {c: !!el.checked} : {v: el.value};
+  });
+  const cv = $('#tf-sig-pad');
+  let sig = '';
+  try{ if(cv && cv._hasInk) sig = cv.toDataURL('image/png'); }catch(e){}
+  return {v:1, savedAt: Date.now(), fields, sig,
+    photos: (tripPhotos||[]).map(p=>({id:p.id, full:p.full, thumb:p.thumb, kind:p.kind, ts:p.ts}))};
+}
+function draftSaveNow(extra){
+  const job = draftActiveJob(); if(!job || DRAFT_RESTORING) return Promise.resolve(false);
+  clearTimeout(DRAFT_T); DRAFT_T = null;
+  return DraftDB.put(draftKey(job), Object.assign(draftCollect(), {jobId: job}, extra||{}));
+}
+function draftSaveSoon(){
+  if(DRAFT_RESTORING || !draftActiveJob()) return;
+  clearTimeout(DRAFT_T); DRAFT_T = setTimeout(()=>{ draftSaveNow(); }, 400);
+}
+/* called once the driver's job form is on screen */
+async function draftAttach(job){
+  if(!job || job._ephemeral || !(S.role && S.role.kind==='driver') || isTestMode()) return;
+  DRAFT_JOB = job.id;
+  const d = await DraftDB.get(draftKey(job.id));
+  if(DRAFT_JOB !== job.id || draftActiveJob() !== job.id) return;   /* form changed while reading */
+  draftShowStoredSignature();
+  if(!d) return;
+  DRAFT_RESTORING = true;
+  try{
+    Object.keys(d.fields||{}).forEach(id=>{
+      const el = document.getElementById(id); if(!el || !$('#sheet').contains(el)) return;
+      const f = d.fields[id];
+      if('c' in f) el.checked = !!f.c; else if(f.v != null) el.value = f.v;
+    });
+    if(Array.isArray(d.photos) && d.photos.length){
+      const have = new Set(tripPhotos.map(p=>p.id));
+      d.photos.forEach(p=>{ if(p && p.full && !have.has(p.id)) tripPhotos.push(p); });
+    }
+    try{ renderFormThumbs(); }catch(e){}
+    try{ updateTimesDisplay(); }catch(e){}
+    try{ if(typeof manTimesSync==='function') manTimesSync(); }catch(e){}
+    if(d.sig){
+      const cv = $('#tf-sig-pad');
+      if(cv){ await new Promise(res=>{ const im = new Image();
+        im.onload = ()=>{ try{ cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height); cv._hasInk = true; }catch(e){} res(); };
+        im.onerror = res; im.src = d.sig; });
+        const hint = $('#tf-sig-hint'); if(hint) hint.style.display = 'none';
+        const ov = $('#tf-sig-stored'); if(ov) ov.remove(); }
+    }
+    const note = document.createElement('div');
+    note.className = 'card'; note.id = 'tf-draft-note';
+    note.style.cssText = 'background:#fff7e8;border:1px solid var(--amber);margin-bottom:8px;font-size:13px';
+    note.innerHTML = d.failed
+      ? '<b>⚠️ NOT SENT YET.</b> Everything you entered is kept on this phone. Check it, then press <b>Done</b> again.'
+      : '📱 Restored from this phone — what you entered earlier is back, signature included.';
+    const edo = $('#sheet').querySelector('.edo'); if(edo) edo.parentNode.insertBefore(note, edo);
+  }finally{ DRAFT_RESTORING = false; }
+}
+/* handover item 17: the pad used to reopen blank even when a signature was already with the office.
+   Show the stored one over the pad; signing again is a deliberate tap. (An image drawn INTO the
+   canvas from another origin would make it unreadable later, so it is laid over the top instead.) */
+function draftShowStoredSignature(){
+  const cv = $('#tf-sig-pad'); if(!cv || $('#tf-sig-stored')) return;
+  const sg = (existingTripPhotos||[]).filter(p=>p && p.kind==='signature' && (p.thumb||p.url)).pop();
+  if(!sg) return;
+  const wrap = cv.parentNode; if(getComputedStyle(wrap).position==='static') wrap.style.position = 'relative';
+  const ov = document.createElement('div'); ov.id = 'tf-sig-stored';
+  ov.style.cssText = 'position:absolute; inset:0; background:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; z-index:2; border-radius:inherit';
+  ov.innerHTML = '<img src="'+esc(sg.thumb||sg.url)+'" alt="signature" style="max-width:92%; max-height:68%; object-fit:contain">'
+    + '<div style="font-size:12px; font-weight:700; color:var(--brand)">✅ Signed — already with the office</div>'
+    + '<button type="button" class="btn ghost slim" onclick="this.parentNode.remove()">✍️ Sign again</button>';
+  wrap.appendChild(ov);
+}
+document.addEventListener('input',  e=>{ if(e.target && $('#sheet') && $('#sheet').contains(e.target)) draftSaveSoon(); }, true);
+document.addEventListener('change', e=>{ if(e.target && $('#sheet') && $('#sheet').contains(e.target) && e.target.type!=='file') draftSaveSoon(); }, true);
+['mouseup','touchend'].forEach(ev=>document.addEventListener(ev, e=>{ if(e.target && e.target.id==='tf-sig-pad') draftSaveSoon(); }, true));
+document.addEventListener('visibilitychange', ()=>{ if(document.hidden) draftSaveNow(); });
+window.addEventListener('pagehide', ()=>{ draftSaveNow(); });
+let LAST_PHOTO_FAILS = [];
+
 let tripPhotos = [];
 let existingTripPhotos = []; /* already-uploaded photos when resuming a saved-for-later trip (Drive-hosted, read-only) */
 function openTripForm(opts){
@@ -2630,6 +2778,7 @@ function openTripForm(opts){
     updateTimesDisplay();
     renderFormThumbs();
     if(!flow.noDO) sigPadInit('tf');
+    draftAttach(job);
     return;
   }
 
@@ -2765,6 +2914,7 @@ async function onPhotoAdd(input, kind){
     input.value = '';
     renderFormThumbs();
     updateTimesDisplay();
+    draftSaveSoon();
     /* read the DO photo now so the DO number + bins show up for a quick check */
     if(kind==='do'){
       const idx = tripPhotos.findIndex(p=>p.kind==='do');
@@ -2854,7 +3004,7 @@ function photoThumbHTML(p){
       <div class="thumb-stamp ${off?'off':''}">${off?'⚠️ ':''}${fmtStamp(p.ts)}</div>
     </div>`;
 }
-function removePhoto(id){ tripPhotos = tripPhotos.filter(p=>p.id!==id); renderFormThumbs(); updateTimesDisplay(); }
+function removePhoto(id){ tripPhotos = tripPhotos.filter(p=>p.id!==id); renderFormThumbs(); updateTimesDisplay(); draftSaveSoon(); }
 function alreadySentThumbHTML(p){
   return `<div style="position:relative">
       <img src="${p.thumb||p.url}" alt="photo" style="opacity:.75; cursor:pointer" onclick="viewFormPhoto('${p.id}')">
@@ -3102,7 +3252,34 @@ let TRIP_SAVING = false; /* one submission per job: blocks a double-tap creating
 async function saveTrip(final){
   if(TRIP_SAVING){ toast('⏳ Already saving — one moment'); return; }
   TRIP_SAVING = true;
-  try{ await saveTripInner(final); } finally { TRIP_SAVING = false; }
+  /* v104: snapshot first, send second. The snapshot is removed only when the whole save is confirmed. */
+  const dj = draftActiveJob(); let snap = null;
+  if(dj){ snap = Object.assign(draftCollect(), {jobId: dj}); await DraftDB.put(draftKey(dj), snap); }
+  LAST_PHOTO_FAILS = [];
+  try{
+    await saveTripInner(final);
+    if(dj){
+      const stillOpen = draftActiveJob() === dj;        /* a required box stopped the save - form is still up */
+      if(stillOpen){ /* nothing sent; the draft stays as it is */ }
+      else if(LAST_PHOTO_FAILS.length){
+        /* the job reached the office but some photos / the signature did not: keep exactly those */
+        const sigFailed = LAST_PHOTO_FAILS.some(p=>p.kind==='signature');
+        await DraftDB.put(draftKey(dj), Object.assign({}, snap, {savedAt: Date.now(), failed: true,
+          photos: LAST_PHOTO_FAILS.filter(p=>p.kind!=='signature').map(p=>({id:p.id, full:p.full, thumb:p.thumb, kind:p.kind, ts:p.ts})),
+          sig: sigFailed ? snap.sig : ''}));
+        toast('⚠️ ' + LAST_PHOTO_FAILS.length + ' photo(s) NOT sent — kept on this phone. Open the job and press Done again.');
+        render();
+      }
+      else { await DraftDB.del(draftKey(dj)); render(); }
+    }
+  }catch(e){
+    if(dj && snap){
+      await DraftDB.put(draftKey(dj), Object.assign({}, snap, {savedAt: Date.now(), failed: true, err: String((e && e.message) || e).slice(0, 200)}));
+      try{ toast('⚠️ NOT SENT — everything is kept on this phone. Open the job and press Done again.'); }catch(_){}
+      try{ render(); }catch(_){}
+    }
+    throw e;
+  } finally { TRIP_SAVING = false; }
 }
 async function saveTripInner(final){
   const isDriver = S.role.kind==='driver';
@@ -3249,7 +3426,8 @@ async function saveTripInner(final){
         const rec = await api('addPhoto', {b64:p.full.split(',')[1], name:k+'-'+jobtag+'-'+cnt[k]+'.jpg'});
         if(rec && rec.id){ rec.kind = p.kind; rec.ts = p.ts || 0; newPhotoRecords.push(rec);
           PhotoDB.put({id:rec.id, full:p.full, thumb:p.thumb, clientId, driverId:draft.driverId, date:draft.date, createdAt:Date.now()}).catch(()=>{}); }
-      }catch(e){}
+        else LAST_PHOTO_FAILS.push(p);
+      }catch(e){ LAST_PHOTO_FAILS.push(p); }
     }
     const patch = {
       binOut, binIn, vehicleNo, timeStart, timeEnd, tAccept, tDO, tBinOut, tBinIn, tEnd,
@@ -3384,7 +3562,7 @@ function openTripDetail(id){
   const t = S.trips.find(x=>x.id===id); if(!t) return;
   dfPhotos = []; /* fresh sheet — never carry a photo over from the last trip opened */
   const c = client(t.clientId), d = driver(t.driverId), ty = ttype(t.typeId);
-  openSheet(sheetTitle(`Trip · ${doLabel(t)} <span class="tag ${t.doType==='vessel'?'vessel':''}">${t.doType.toUpperCase()}</span>`) + `
+  openSheet(sheetTitle(`Trip · ${doLabel(t)} <span class="tag ${t.doType==='vessel'?'vessel':''}">${String(t.doType||'land').toUpperCase()}</span>`) + `
     <div class="card" style="box-shadow:none; background:var(--bg); margin:8px 0">
       <div class="title" style="font-weight:800">${esc(c?c.name:'?')}</div>
       <div class="muted" style="margin-top:4px">${esc(d.name)} · ${fmtDate(t.date)}</div>
@@ -4832,6 +5010,7 @@ async function reportHealth(reason){
       lsKB, storageFull: !!STORAGE_FULL, idbOk: !!StateIDB.ok, storage: est,
       trips: (S.trips||[]).length, jobs: (S.jobs||[]).length,
       unsynced: (S.trips||[]).filter(t=>t && t._unsynced).length,
+      drafts: DraftDB.keys.size, notSent: DraftDB.failed.size,
       openJobs: (S.jobs||[]).filter(j=>j && j.driverId===me && (j.status==='assigned'||j.status==='in_progress')).length,
       rev: S.rev||0, lastSyncOk: LAST_SYNC_OK_AT ? new Date(LAST_SYNC_OK_AT).toISOString() : null,
       syncErr: LAST_SYNC_ERR ? {at: new Date(LAST_SYNC_ERR.at).toISOString(), msg: String(LAST_SYNC_ERR.msg).slice(0,160)} : null,
@@ -4894,6 +5073,7 @@ render();
   }catch(e){ StateIDB.ok = false; }
   StateIDB.ready = true;
   StateIDB.schedule(S);
+  try{ await DraftDB.boot(); if(DraftDB.keys.size) render(); }catch(e){}
   try{ await bootRemote(); }catch(e){}
   reportHealth('open');
   checkRollout();
