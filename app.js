@@ -203,7 +203,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v104';
+const APP_BUILD = 'v105';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -1835,7 +1835,7 @@ function driverJobCard(j){
     ${wp
       ? `<button class="btn djob-act" onclick="openWeighForm(${trip.id})">⚖️ Add weight</button>`
       : started
-        ? `${DraftDB.failed.has(draftKey(j.id)) ? '<div class="djob-sub" style="color:var(--red);font-weight:800;margin-top:6px">⚠️ NOT SENT — kept on this phone. Open and press Done again.</div>' : ''}<button class="btn djob-act" onclick="openTripForm({jobId:${j.id}})">${(trip || DraftDB.keys.has(draftKey(j.id))) ? '📸 Continue job' : '📸 Start job'}</button>`
+        ? `${DraftDB.failed.has(draftKey(j.id)) ? '<div class="djob-sub" style="color:var(--red);font-weight:800;margin-top:6px">⚠️ NOT SENT YET — kept on this phone. It sends by itself when there is signal; or open it and press Done.</div>' : ''}<button class="btn djob-act" onclick="openTripForm({jobId:${j.id}})">${(trip || DraftDB.keys.has(draftKey(j.id))) ? '📸 Continue job' : '📸 Start job'}</button>`
         : `<button class="btn djob-act" onclick="acceptJob(${j.id})">▶️ Accept job</button>`}
     ${!wp && trip && !hasWeight ? `<button class="btn ghost" style="margin-top:8px" onclick="openWeighForm(${trip.id})">⚖️ Add weight</button>` : ''}
     ${j.status!=='done' ? `<button class="btn ghost slim" style="margin-top:8px; color:var(--red); border-color:var(--red)" onclick="voidJob(${j.id})">🚫 Cancel job</button>` : ''}
@@ -2634,6 +2634,44 @@ document.addEventListener('change', e=>{ if(e.target && $('#sheet') && $('#sheet
 document.addEventListener('visibilitychange', ()=>{ if(document.hidden) draftSaveNow(); });
 window.addEventListener('pagehide', ()=>{ draftSaveNow(); });
 let LAST_PHOTO_FAILS = [];
+/* v105: SENDS ITSELF. When a new job's send fails, the exact request (photos and signature inside it)
+   is kept with the draft. It is tried again when signal returns, when the app is reopened and once a
+   minute while the app is on screen - the driver does not have to press Done twice. The server already
+   folds a second trip for the same job into the first, so a repeat can never make a duplicate DO. */
+let LAST_ADDTRIP = null, API_QUIET = false, DRAFT_RESENDING = false;
+function newOpId(){
+  let dev = 'dev'; try{ dev = localStorage.getItem('lirich-dev-id') || 'dev'; }catch(e){}
+  return String(dev).slice(0, 24) + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+}
+async function draftResendAll(){
+  if(DRAFT_RESENDING || TRIP_SAVING || !navigator.onLine || !DraftDB.failed.size) return;
+  if(!(S.auth && S.role && S.role.kind==='driver') || isTestMode()) return;
+  DRAFT_RESENDING = true;
+  try{
+    for(const k of [...DraftDB.failed]){
+      const d = await DraftDB.get(k);
+      if(!d || !d.resend || !d.resend.payload) continue;         /* nothing that can go by itself: driver presses Done */
+      if(draftActiveJob() === d.jobId) continue;                 /* the driver has this job open right now */
+      if((d.tries||0) >= 30) continue;                           /* stop trying alone; the card stays red */
+      let res = null;
+      API_QUIET = true;
+      try{ res = await api('addTrip', d.resend.payload); }
+      catch(e){
+        await DraftDB.put(k, Object.assign({}, d, {failed: true, tries: (d.tries||0)+1, err: String((e && e.message) || e).slice(0, 200)}));
+        continue;
+      }
+      finally{ API_QUIET = false; }
+      if(mutationEntity(res, 'trip')){
+        await DraftDB.del(k);
+        try{ toast('✅ Sent to office — the job that was waiting on this phone has gone through'); render(); }catch(e){}
+      }
+    }
+  }catch(e){}
+  finally{ DRAFT_RESENDING = false; API_QUIET = false; }
+}
+window.addEventListener('online', ()=>{ setTimeout(draftResendAll, 1500); });
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) setTimeout(draftResendAll, 1200); });
+setInterval(()=>{ if(!document.hidden) draftResendAll(); }, 60000);
 
 let tripPhotos = [];
 let existingTripPhotos = []; /* already-uploaded photos when resuming a saved-for-later trip (Drive-hosted, read-only) */
@@ -2989,7 +3027,8 @@ function manTimesSync(){
 }
 /* the photo-stamped start/end for this job's flow, in ms (0 where there is no photo) */
 function photoTimes(flow){
-  if(flow.start) return {start: firstTs(flow.start), end: firstTs(flow.end)};
+  if(flow.start){ const a = firstTs(flow.start), b = firstTs(flow.end);
+    return (a && b && b < a) ? {start: b, end: a} : {start: a, end: b}; }   /* v105: earlier first */
   if(flow.mark)  return {start: firstTs(flow.mark), end: 0};
   if(flow.fixed) return {start: 0, end: firstTs('bin')};
   return {start: 0, end: 0};
@@ -3255,7 +3294,7 @@ async function saveTrip(final){
   /* v104: snapshot first, send second. The snapshot is removed only when the whole save is confirmed. */
   const dj = draftActiveJob(); let snap = null;
   if(dj){ snap = Object.assign(draftCollect(), {jobId: dj}); await DraftDB.put(draftKey(dj), snap); }
-  LAST_PHOTO_FAILS = [];
+  LAST_PHOTO_FAILS = []; LAST_ADDTRIP = null;
   try{
     await saveTripInner(final);
     if(dj){
@@ -3274,8 +3313,10 @@ async function saveTrip(final){
     }
   }catch(e){
     if(dj && snap){
-      await DraftDB.put(draftKey(dj), Object.assign({}, snap, {savedAt: Date.now(), failed: true, err: String((e && e.message) || e).slice(0, 200)}));
-      try{ toast('⚠️ NOT SENT — everything is kept on this phone. Open the job and press Done again.'); }catch(_){}
+      const again = (LAST_ADDTRIP && LAST_ADDTRIP.action==='addTrip') ? {payload: LAST_ADDTRIP.payload} : null;
+      await DraftDB.put(draftKey(dj), Object.assign({}, snap, {savedAt: Date.now(), failed: true, tries: 0, resend: again, err: String((e && e.message) || e).slice(0, 200)}));
+      try{ toast(again ? '⚠️ NOT SENT YET — kept on this phone. It will send by itself when there is signal.'
+                       : '⚠️ NOT SENT — everything is kept on this phone. Open the job and press Done again.'); }catch(_){}
       try{ render(); }catch(_){}
     }
     throw e;
@@ -3336,7 +3377,8 @@ async function saveTripInner(final){
     tBinOut = (draft&&draft.tBinOut) || firstTs('out');
     tBinIn = (draft&&draft.tBinIn) || firstTs('in');
     if(flow.start){              /* Exchange: whichever kind is start/end drives the time */
-      const tStart = flow.start==='out'?tBinOut:tBinIn, tE = flow.end==='out'?tBinOut:tBinIn;
+      let tStart = flow.start==='out'?tBinOut:tBinIn, tE = flow.end==='out'?tBinOut:tBinIn;
+      if(tStart && tE && tE < tStart){ const sw = tStart; tStart = tE; tE = sw; }   /* v105 */
       timeStart = msToHM(tStart); timeEnd = msToHM(tE); tEnd = tE;
     }else if(flow.mark){          /* Collect (bin out) / Delivery (bin in) */
       const tM = flow.mark==='out'?tBinOut:tBinIn;
@@ -4034,14 +4076,20 @@ async function api(action, payload){
   }
   const url = S.settings && S.settings.sheetUrl;
   if(!url){ toast('⚠️ No database URL configured'); throw new Error('no url'); }
-  if(!navigator.onLine){ toast('⚠️ You are offline — change NOT saved. Reconnect and try again.'); throw new Error('offline'); }
+  /* v105: each save has its own id (opId). Sent again with the same id, the server answers with the first
+     result instead of applying it twice (server side from the Sunday 1 change; ignored before that). */
+  if(action==='addTrip' || action==='updateTrip'){
+    if(!(payload && payload.opId)) payload = Object.assign({opId: newOpId()}, payload||{});
+    if(action==='addTrip') LAST_ADDTRIP = {action, payload};
+  }
+  if(!navigator.onLine){ if(!API_QUIET && !TRIP_SAVING) toast('⚠️ You are offline — change NOT saved. Reconnect and try again.'); throw new Error('offline'); }
   /* plain body (no headers) keeps this a "simple" request — no CORS preflight */
   const res = await fetch(url, {method:'POST', body: JSON.stringify(Object.assign({action, key: DEVICE_KEY, protocol:2}, payload||{}))});
   const raw = await res.text();
   let d;
   try{ d = JSON.parse(raw); }
   catch(e){ toast('⚠️ Database script is outdated — paste the new google-sheet-sync.gs and redeploy'); throw new Error('outdated script'); }
-  if(d.error){ if(!/trip_missing/.test(String(d.error))) toast('⚠️ Database: ' + d.error); throw new Error(d.error); }
+  if(d.error){ if(!API_QUIET && !/trip_missing/.test(String(d.error))) toast('⚠️ Database: ' + d.error); throw new Error(d.error); }
   if(d.rev && Array.isArray(d.jobs) && Array.isArray(d.trips)) adoptShared(d); /* old server */
   else if(d.rev) applyCompact(d); /* compact mutation response */
   return d;
@@ -5073,7 +5121,7 @@ render();
   }catch(e){ StateIDB.ok = false; }
   StateIDB.ready = true;
   StateIDB.schedule(S);
-  try{ await DraftDB.boot(); if(DraftDB.keys.size) render(); }catch(e){}
+  try{ await DraftDB.boot(); if(DraftDB.keys.size) render(); setTimeout(draftResendAll, 4000); }catch(e){}
   try{ await bootRemote(); }catch(e){}
   reportHealth('open');
   checkRollout();

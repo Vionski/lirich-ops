@@ -1,4 +1,4 @@
-const CACHE = 'lirich-ops-v104';
+const CACHE = 'lirich-ops-v105';
 const ASSETS = ['./', './index.html', './app.js', './manifest.json',
   './logo.png', './edo-logo-gold.png', './icon-gold-192.png', './icon-gold-512.png', './icon-gold-maskable-512.png'];
 
