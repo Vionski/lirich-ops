@@ -203,7 +203,7 @@ function readExifDateMs(buf){
 /* real current date (device-local, so Singapore stays Singapore after midnight UTC) */
 /* Shown in the driver header so the running build is visible without dev tools.
    ⚠ KEEP IN STEP WITH sw.js CACHE on every deploy — that is the whole point of it. */
-const APP_BUILD = 'v105';
+const APP_BUILD = 'v106';
 const TODAY = (()=>{ const d = new Date();
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); })();
 
@@ -283,10 +283,26 @@ const JOB_FLOW = {
       {k:'out', label:'📷 BIN OUT — same bin picked up loaded', hint:'optional · sets Time End', req:false},
       {k:'do',  label:'📷 DO / PSA', hint:'optional', req:false}],
     bins:['in','out'], start:'in', end:'out' },
+  /* v106 17 Dec 2026 (Michelle): vessel garbage jobs for Evolve / Alfaship / Valueship. The garbage
+     certificate needs Time In and Time Out, and the port papers often carry neither. Two photos
+     give them - the same photo-time rule as Exchange: ARRIVED sets Time In, FINISHED sets Time Out. */
+  Vessel:   { photos:[
+      {k:'in',  label:'\ud83d\udcf7 ARRIVED AT QUAY \u2014 photo of the vessel / lighter', hint:'sets Time In', req:false},
+      {k:'out', label:'\ud83d\udcf7 FINISHED \u2014 loaded bin, before you leave the quay', hint:'sets Time Out', req:false},
+      {k:'do',  label:'\ud83d\udcf7 PAPERS \u2014 cargo declaration, job order, landing note', hint:'one photo each', req:false}],
+    bins:['out'], start:'in', end:'out', vessel:true },
 };
 /* weighbridge photos are NOT part of phase 1 — the yard is a different location from the client
    site, so weight is always captured later via the ⚖️ Add weight step (openWeighForm/saveWeigh). */
-function jobFlow(job){ return (job && JOB_FLOW[job.jobType]) || JOB_FLOW.Exchange; }
+const VESSEL_CERT_CLIENTS = /evolve\s*automation|alfaship|value\s*ship|value\s*maritime/i;
+function isVesselCertJob(job){
+  if(!job) return false;
+  try{ const c = clientForJob(job); return !!(c && VESSEL_CERT_CLIENTS.test(String(c.name||''))); }catch(e){ return false; }
+}
+function jobFlow(job){
+  if(isVesselCertJob(job)) return JOB_FLOW.Vessel;            /* v106 */
+  return (job && JOB_FLOW[job.jobType]) || JOB_FLOW.Exchange;
+}
 /* waste types the driver ticks on a land DO (mirrors the paper SEF; multi-select + Others free-text) */
 const WASTE_TYPES = ['General Waste','Wood Waste','Plastic Waste','Metal Waste','Mixed Waste','Food Waste'];
 /* v100 8 Dec 2026 (Michelle / Zion): the tick list was a fixed six, so a job the office set as
@@ -3516,6 +3532,7 @@ async function saveTripInner(final){
     tAccept, tDO, tBinOut, tBinIn, tEnd, tWeight: 0,
     disposeTo, tonnage, tonnAdj: 0, distance, surcharges, remarks,
     surchargeClaims, otherClaim,
+    vesselFlow: isVesselCertJob(job) || undefined,             /* v106: times came from ARRIVED / FINISHED photos */
     otherFeeReason: job ? (job.otherFeeReason||'') : '', otherFeeAmount: job ? (Number(job.otherFeeAmount)||0) : 0,
     doType: doTypeV, doNo: doNoInput,
     waste, wasteTypes, wasteOther, vessel, sigName, sigPosition,
